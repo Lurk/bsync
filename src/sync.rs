@@ -9,7 +9,7 @@ use ignore::WalkBuilder;
 use walkdir::WalkDir;
 
 use crate::config::ResolvedPair;
-use crate::gitignore::GitignoreCache;
+use crate::gitignore::{GitignoreCache, is_git_internal};
 
 /// Outcome of a successful sync_file call. Distinguishes a real copy/transform
 /// from a no-op skip caused by empty-source/empty-output protection, so callers
@@ -366,6 +366,7 @@ fn collect_matching_files(
     if let Some(cache) = gi_cache {
         for entry in WalkBuilder::new(base)
             .hidden(false)
+            .filter_entry(|e| e.file_name() != ".git")
             .build()
             .filter_map(|e| e.ok())
         {
@@ -373,16 +374,22 @@ fn collect_matching_files(
             if path.is_file()
                 && glob.is_match(path)
                 && let Ok(relative) = path.strip_prefix(base)
+                && !is_git_internal(relative)
                 && !cache.lock().unwrap().is_ignored(relative)
             {
                 files.insert(relative.to_path_buf(), path.to_path_buf());
             }
         }
     } else {
-        for entry in WalkDir::new(base).into_iter().filter_map(|e| e.ok()) {
+        for entry in WalkDir::new(base)
+            .into_iter()
+            .filter_entry(|e| e.file_name() != ".git")
+            .filter_map(|e| e.ok())
+        {
             if entry.file_type().is_file()
                 && glob.is_match(entry.path())
                 && let Ok(relative) = entry.path().strip_prefix(base)
+                && !is_git_internal(relative)
             {
                 files.insert(relative.to_path_buf(), entry.path().to_path_buf());
             }
@@ -494,6 +501,44 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert!(files.contains_key(&PathBuf::from("a.md")));
         assert!(files.contains_key(&PathBuf::from("sub/b.md")));
+    }
+
+    #[test]
+    fn test_collect_matching_files_skips_git_dir() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path();
+        fs::write(base.join("a.md"), "").unwrap();
+        fs::write(base.join(".gitignore"), "").unwrap();
+        fs::create_dir_all(base.join(".git/objects/ab")).unwrap();
+        fs::write(base.join(".git/HEAD"), "").unwrap();
+        fs::write(base.join(".git/objects/ab/cdef"), "").unwrap();
+        fs::create_dir_all(base.join("sub/.git")).unwrap();
+        fs::write(base.join("sub/.git/config"), "").unwrap();
+
+        let pattern = format!("{}/**/*", base.display());
+        let glob = Glob::new(&pattern).unwrap().compile_matcher();
+
+        // Without gitignore cache (WalkDir path)
+        let files = collect_matching_files(base, &glob, None);
+        let mut keys: Vec<_> = files.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![PathBuf::from(".gitignore"), PathBuf::from("a.md")]
+        );
+
+        // With gitignore cache (WalkBuilder path)
+        let cache = Arc::new(Mutex::new(GitignoreCache::new(
+            base.to_path_buf(),
+            base.to_path_buf(),
+        )));
+        let files = collect_matching_files(base, &glob, Some(&cache));
+        let mut keys: Vec<_> = files.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![PathBuf::from(".gitignore"), PathBuf::from("a.md")]
+        );
     }
 
     #[test]

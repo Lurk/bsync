@@ -7,7 +7,7 @@ use std::time::Duration;
 use walkdir::WalkDir;
 
 use crate::filename_map::{FilenameMap, SuffixToken, tokenize_suffix, wildcard_shapes_compatible};
-use crate::gitignore::GitignoreCache;
+use crate::gitignore::{GitignoreCache, is_git_internal};
 
 pub const DEFAULT_PIPELINE_TIMEOUT_SECS: u64 = 300;
 
@@ -468,6 +468,7 @@ fn count_matching_files(
     if let Some(cache) = gi_cache {
         WalkBuilder::new(base)
             .hidden(false)
+            .filter_entry(|e| e.file_name() != ".git")
             .build()
             .filter_map(|e| e.ok())
             .filter(|e| {
@@ -475,13 +476,14 @@ fn count_matching_files(
                     && glob.is_match(e.path())
                     && e.path()
                         .strip_prefix(base)
-                        .map(|rel| !cache.is_ignored(rel))
+                        .map(|rel| !is_git_internal(rel) && !cache.is_ignored(rel))
                         .unwrap_or(false)
             })
             .count()
     } else {
         WalkDir::new(base)
             .into_iter()
+            .filter_entry(|e| e.file_name() != ".git")
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file() && glob.is_match(e.path()))
             .count()

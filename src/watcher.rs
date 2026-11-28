@@ -6,7 +6,7 @@ use globset::GlobMatcher;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 use crate::config::ResolvedPair;
-use crate::gitignore::GitignoreCache;
+use crate::gitignore::{GitignoreCache, is_git_internal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -51,6 +51,9 @@ fn make_handler(
             let Ok(relative) = path.strip_prefix(&base) else {
                 continue;
             };
+            if is_git_internal(relative) {
+                continue;
+            }
             if let Some(ref cache) = gi_cache
                 && cache.lock().unwrap().is_ignored(relative)
             {
@@ -193,5 +196,58 @@ mod tests {
         call_handler(&handler, EventKind::Access(AccessKind::Any), file_path);
 
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_handler_skips_git_internals() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().to_path_buf();
+        let pattern = format!("{}/**/*", base.display());
+        let glob = Glob::new(&pattern).unwrap().compile_matcher();
+        let (tx, rx) = mpsc::channel();
+
+        let handler = make_handler(0, Side::A, base.clone(), glob, None, tx);
+
+        for rel in [".git/index.lock", ".git/objects/ab/cdef", "sub/.git/HEAD"] {
+            call_handler(
+                &handler,
+                EventKind::Create(CreateKind::File),
+                base.join(rel),
+            );
+            call_handler(
+                &handler,
+                EventKind::Remove(RemoveKind::File),
+                base.join(rel),
+            );
+        }
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_handler_keeps_gitignore_and_similar_names() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().to_path_buf();
+        let pattern = format!("{}/**/*", base.display());
+        let glob = Glob::new(&pattern).unwrap().compile_matcher();
+        let (tx, rx) = mpsc::channel();
+
+        let handler = make_handler(0, Side::A, base.clone(), glob, None, tx);
+        call_handler(
+            &handler,
+            EventKind::Create(CreateKind::File),
+            base.join(".gitignore"),
+        );
+        call_handler(
+            &handler,
+            EventKind::Create(CreateKind::File),
+            base.join("my.git/notes.md"),
+        );
+
+        assert_eq!(rx.try_recv().unwrap().relative, PathBuf::from(".gitignore"));
+        assert_eq!(
+            rx.try_recv().unwrap().relative,
+            PathBuf::from("my.git/notes.md")
+        );
     }
 }

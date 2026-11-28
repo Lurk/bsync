@@ -4,6 +4,16 @@ use std::time::{Duration, Instant};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use walkdir::WalkDir;
 
+/// True if `relative` lies inside a `.git` directory (at any depth).
+///
+/// Git's internal files must never be synced: copying objects, lock files or
+/// rebase state while git is writing them corrupts the repository. `.gitignore`
+/// rules cannot express this (git never lists `.git/` itself), so it is
+/// enforced unconditionally.
+pub fn is_git_internal(relative: &Path) -> bool {
+    relative.components().any(|c| c.as_os_str() == ".git")
+}
+
 pub struct GitignoreCache {
     a_base: PathBuf,
     b_base: PathBuf,
@@ -76,6 +86,16 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_is_git_internal() {
+        assert!(is_git_internal(Path::new(".git")));
+        assert!(is_git_internal(Path::new(".git/index.lock")));
+        assert!(is_git_internal(Path::new("sub/.git/objects/ab/cd")));
+        assert!(!is_git_internal(Path::new(".gitignore")));
+        assert!(!is_git_internal(Path::new("my.git/notes.md")));
+        assert!(!is_git_internal(Path::new("notes/git.md")));
+    }
 
     #[test]
     fn test_ignored_on_a_side_blocks_both() {
