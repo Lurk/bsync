@@ -15,7 +15,7 @@ tracing-appender = "0.2.5"
 walkdir = "2.5.0"
 signal-hook = "0.4.4"
 libc = "0.2.183"
-clap = { version = "4.6.1", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 regex = "1.12.3"
 
 [dev-dependencies]
