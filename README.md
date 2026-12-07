@@ -32,6 +32,25 @@ bsync add -a '~/docs/**/*.md' -b '~/backup/docs/**/*.md.gz' \
     --b-to-a 'gunzip -c'
 ```
 
+Both watch roots (the directory before the first glob metacharacter) must already exist, otherwise `add` fails. Pass `--create-dirs` to create missing roots:
+
+```
+bsync add -a '~/notes/**/*.md' -b '~/backup/notes/**/*.md' --create-dirs
+```
+
+`add` resolves `~` and symlinks, writing absolute canonical paths to the config.
+
+All `add` flags:
+
+| Flag | Config key | Meaning |
+|------|------------|---------|
+| `-a`, `-b` | `a`, `b` | Glob patterns for each side |
+| `--delete` | `sync_deletions` | Propagate deletions |
+| `--allow-empty-sync` | `allow_empty_sync` | Allow 0-byte files to overwrite non-empty ones (see [Cloud storage compatibility](#cloud-storage-compatibility)) |
+| `--a-to-b`, `--b-to-a` | `a_to_b`, `b_to_a` | Content transform commands; both required together |
+| `--pipeline-timeout-secs` | `pipeline_timeout_secs` | Per-file pipeline timeout, default 300; requires a transform |
+| `--create-dirs` | — | Create missing watch roots |
+
 ### Remove a sync pair
 
 ```
@@ -77,6 +96,14 @@ This generates a launchd plist on macOS or a systemd unit on Linux.
 bsync reload
 ```
 
+### Restart the service
+
+```
+bsync restart
+```
+
+Restarts the daemon so it picks up a new binary (e.g. after `cargo install`). Config changes only need `reload`.
+
 ### Uninstall the service
 
 ```
@@ -85,7 +112,9 @@ bsync uninstall
 
 ## Configuration
 
-Default config path: `~/.config/bsync/config.toml`
+Default config path: `~/.config/bsync/config.toml`. `run`, `validate`, `install`, `add` and `remove` accept `--config <path>` to use another file.
+
+Log verbosity follows `RUST_LOG` (default `info`), e.g. `RUST_LOG=debug bsync run`.
 
 ```toml
 [[pair]]
@@ -106,11 +135,13 @@ a_to_b = "gzip -c"
 b_to_a = "gunzip -c"
 ```
 
-Each pair defines two glob patterns. The static prefix (everything before the first glob metacharacter) is the watched root directory. The glob suffix filters which files get synced.
+Each pair defines two glob patterns. The static prefix (everything before the first glob metacharacter) is the watched root directory. The glob suffix filters which files get synced. Both watch roots must exist when the daemon starts or the config is reloaded (`bsync add --create-dirs` creates them).
 
 ## How it works
 
-A filesystem watcher (via [notify](https://docs.rs/notify)) is created for each side of every pair. File events are pushed into a channel, filtered by glob match, and then copied to the other side.
+On startup (and on reload) bsync runs an initial sync for every pair: a file present on only one side is copied to the other, and when both sides have it, the one with the newer mtime wins. Initial sync never deletes files.
+
+A filesystem watcher (via [notify](https://docs.rs/notify)) is then created for each side of every pair. File events are pushed into a channel, filtered by glob match, and then copied to the other side.
 
 To prevent infinite sync loops, bsync skips a sync when source and destination already have matching mtimes. After every sync, the source's mtime is propagated to the destination, so steady-state mtime equality is the loop-breaking invariant: any echo event — from FSEvents racing our own write, from cloud-storage providers re-touching files, or from any other source — finds matching mtimes and short-circuits. A real user edit changes source mtime, breaking the equality and triggering a real sync.
 
@@ -125,6 +156,7 @@ When a sync pair uses glob patterns, bsync automatically respects `.gitignore` r
 - **Union semantics:** if a file is gitignored on *either* side of a pair, it is skipped in *both* directions. This prevents syncing build artifacts, caches, and other generated files regardless of which side defines the rule.
 - **Plain path pairs** (no glob metacharacters) do not check `.gitignore`.
 - Parent and nested `.gitignore` files are all respected.
+- Files inside `.git` directories are never synced, even with no `.gitignore`.
 - Rules are refreshed automatically (1-second cache) — no restart needed after `.gitignore` edits.
 
 ## Cloud storage compatibility
