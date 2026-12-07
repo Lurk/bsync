@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-notify = "8.2.0"
+notify = "9.0.0"
 globset = "0.4.22"
 ignore = "0.4.35"
 toml = "1.1.2+spec-1.1.0"
