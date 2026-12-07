@@ -66,6 +66,9 @@ enum Commands {
         /// Per-file timeout (seconds) for the pipeline command. Defaults to 300.
         #[arg(long, requires = "a_to_b")]
         pipeline_timeout_secs: Option<u64>,
+        /// Create watch root directories that do not exist yet
+        #[arg(long)]
+        create_dirs: bool,
         /// Path to config file
         #[arg(long, default_value_os_t = config::default_config_path())]
         config: PathBuf,
@@ -170,6 +173,7 @@ fn main() {
             a_to_b,
             b_to_a,
             pipeline_timeout_secs,
+            create_dirs,
             config,
         } => {
             let _guard = init_logging(false);
@@ -184,9 +188,13 @@ fn main() {
                 a_to_b,
                 b_to_a,
                 pipeline_timeout_secs,
+                create_dirs,
             ) {
-                Ok((a_resolved, b_resolved)) => {
-                    println!("Added pair: {} <-> {}", a_resolved, b_resolved);
+                Ok(added) => {
+                    for dir in &added.created {
+                        println!("Created directory: {}", dir.display());
+                    }
+                    println!("Added pair: {} <-> {}", added.a, added.b);
                     println!("Config: {}", config.display());
                 }
                 Err(e) => {

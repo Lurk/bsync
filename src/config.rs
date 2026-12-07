@@ -73,7 +73,17 @@ pub enum ContentTransform {
 
 #[derive(Debug)]
 pub enum ConfigError {
-    Io(std::io::Error),
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// Watch root of a pattern passed to `add` does not exist.
+    AddRootNotFound {
+        side: &'static str,
+        pattern: String,
+        root: PathBuf,
+    },
     Parse(toml::de::Error),
     InvalidGlob(String, globset::Error),
     MismatchedGlobSuffix {
@@ -107,7 +117,23 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConfigError::Io(e) => write!(f, "IO error: {e}"),
+            ConfigError::Io {
+                action,
+                path,
+                source,
+            } => write!(f, "cannot {action} '{}': {source}", path.display()),
+            ConfigError::AddRootNotFound {
+                side,
+                pattern,
+                root,
+            } => write!(
+                f,
+                "{side} watch root does not exist: {root}\n  (from pattern '{pattern}')\n  \
+                 Create it with: mkdir -p {quoted}\n  \
+                 or rerun with --create-dirs",
+                root = root.display(),
+                quoted = shell_quote(root),
+            ),
             ConfigError::Parse(e) => write!(f, "TOML parse error: {e}"),
             ConfigError::InvalidGlob(pat, e) => write!(f, "Invalid glob '{pat}': {e}"),
             ConfigError::MismatchedGlobSuffix { a, b } => {
@@ -145,7 +171,30 @@ impl fmt::Display for ConfigError {
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConfigError::Io { source, .. } => Some(source),
+            ConfigError::Parse(e) => Some(e),
+            ConfigError::InvalidGlob(_, e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+fn io_err(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> ConfigError {
+    let path = path.to_path_buf();
+    move |source| ConfigError::Io {
+        action,
+        path,
+        source,
+    }
+}
+
+/// Quote a path for pasting into a POSIX shell.
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
 
 pub fn extract_watch_root(pattern: &str) -> PathBuf {
     let path = Path::new(pattern);
@@ -191,7 +240,7 @@ fn expand_tilde(path: &str) -> String {
 }
 
 pub fn load(path: &Path) -> Result<Vec<ResolvedPair>, ConfigError> {
-    let content = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+    let content = std::fs::read_to_string(path).map_err(io_err("read config", path))?;
     let config: Config = toml::from_str(&content).map_err(ConfigError::Parse)?;
 
     if config.pair.is_empty() {
@@ -386,16 +435,46 @@ pub fn default_config_path() -> PathBuf {
         .join("config.toml")
 }
 
-fn canonicalize_pattern(pattern: &str) -> Result<String, ConfigError> {
+#[derive(Debug)]
+pub struct AddedPair {
+    pub a: String,
+    pub b: String,
+    /// Watch roots created because of `create_dirs`.
+    pub created: Vec<PathBuf>,
+}
+
+/// Canonicalize the watch root of `pattern`, optionally creating it first.
+/// Returns the canonical pattern and, if it was created, the root path.
+fn canonicalize_pattern(
+    side: &'static str,
+    pattern: &str,
+    create_dirs: bool,
+) -> Result<(String, Option<PathBuf>), ConfigError> {
     let expanded = expand_tilde(pattern);
     let root = extract_watch_root(&expanded);
     let suffix = extract_glob_suffix(&expanded);
-    let canonical_root = std::fs::canonicalize(&root).map_err(ConfigError::Io)?;
-    if suffix.is_empty() {
-        Ok(canonical_root.display().to_string())
-    } else {
-        Ok(format!("{}/{}", canonical_root.display(), suffix))
+
+    let mut created = None;
+    if !root.exists() {
+        if !create_dirs {
+            return Err(ConfigError::AddRootNotFound {
+                side,
+                pattern: pattern.to_string(),
+                root,
+            });
+        }
+        std::fs::create_dir_all(&root).map_err(io_err("create watch root", &root))?;
+        created = Some(root.clone());
     }
+
+    let canonical_root =
+        std::fs::canonicalize(&root).map_err(io_err("resolve watch root", &root))?;
+    let canonical = if suffix.is_empty() {
+        canonical_root.display().to_string()
+    } else {
+        format!("{}/{}", canonical_root.display(), suffix)
+    };
+    Ok((canonical, created))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -408,9 +487,11 @@ pub fn add_pair(
     a_to_b: Option<String>,
     b_to_a: Option<String>,
     pipeline_timeout_secs: Option<u64>,
-) -> Result<(String, String), ConfigError> {
-    let a_canonical = canonicalize_pattern(a)?;
-    let b_canonical = canonicalize_pattern(b)?;
+    create_dirs: bool,
+) -> Result<AddedPair, ConfigError> {
+    let (a_canonical, a_created) = canonicalize_pattern("A", a, create_dirs)?;
+    let (b_canonical, b_created) = canonicalize_pattern("B", b, create_dirs)?;
+    let created: Vec<PathBuf> = a_created.into_iter().chain(b_created).collect();
 
     let check = PairConfig {
         a: a_canonical.clone(),
@@ -424,11 +505,11 @@ pub fn add_pair(
     resolve_pairs(std::slice::from_ref(&check))?;
 
     let mut config = if path.exists() {
-        let content = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+        let content = std::fs::read_to_string(path).map_err(io_err("read config", path))?;
         toml::from_str::<Config>(&content).map_err(ConfigError::Parse)?
     } else {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
+            std::fs::create_dir_all(parent).map_err(io_err("create config directory", parent))?;
         }
         Config { pair: Vec::new() }
     };
@@ -436,13 +517,17 @@ pub fn add_pair(
     config.pair.push(check);
 
     let content = toml::to_string_pretty(&config).expect("Failed to serialize config");
-    std::fs::write(path, content).map_err(ConfigError::Io)?;
+    std::fs::write(path, content).map_err(io_err("write config", path))?;
 
-    Ok((a_canonical, b_canonical))
+    Ok(AddedPair {
+        a: a_canonical,
+        b: b_canonical,
+        created,
+    })
 }
 
 pub fn remove_pair(path: &Path, number: usize) -> Result<PairConfig, ConfigError> {
-    let content = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+    let content = std::fs::read_to_string(path).map_err(io_err("read config", path))?;
     let mut config: Config = toml::from_str(&content).map_err(ConfigError::Parse)?;
 
     if number == 0 || number > config.pair.len() {
@@ -455,7 +540,7 @@ pub fn remove_pair(path: &Path, number: usize) -> Result<PairConfig, ConfigError
     let removed = config.pair.remove(number - 1);
 
     let content = toml::to_string_pretty(&config).expect("Failed to serialize config");
-    std::fs::write(path, content).map_err(ConfigError::Io)?;
+    std::fs::write(path, content).map_err(io_err("write config", path))?;
 
     Ok(removed)
 }
@@ -618,6 +703,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
 
@@ -641,11 +727,22 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         let a1 = format!("{}/**/*.md", dir_a.display());
         let b1 = format!("{}/**/*.md", dir_b.display());
-        add_pair(&config_path, &a1, &b1, false, false, None, None, None).unwrap();
+        add_pair(
+            &config_path,
+            &a1,
+            &b1,
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
 
         let a2 = format!("{}/**/*.txt", dir_c.display());
         let b2 = format!("{}/**/*.txt", dir_d.display());
-        add_pair(&config_path, &a2, &b2, true, false, None, None, None).unwrap();
+        add_pair(&config_path, &a2, &b2, true, false, None, None, None, false).unwrap();
 
         let pairs = load(&config_path).unwrap();
         assert_eq!(pairs.len(), 2);
@@ -667,11 +764,22 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         let a1 = format!("{}/**/*.md", dir_a.display());
         let b1 = format!("{}/**/*.md", dir_b.display());
-        add_pair(&config_path, &a1, &b1, false, false, None, None, None).unwrap();
+        add_pair(
+            &config_path,
+            &a1,
+            &b1,
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
 
         let a2 = format!("{}/**/*.txt", dir_c.display());
         let b2 = format!("{}/**/*.txt", dir_d.display());
-        add_pair(&config_path, &a2, &b2, true, false, None, None, None).unwrap();
+        add_pair(&config_path, &a2, &b2, true, false, None, None, None, false).unwrap();
 
         let removed = remove_pair(&config_path, 1).unwrap();
         assert!(removed.a.contains("a/"));
@@ -693,7 +801,7 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         let a = format!("{}/**/*.md", dir_a.display());
         let b = format!("{}/**/*.md", dir_b.display());
-        add_pair(&config_path, &a, &b, false, false, None, None, None).unwrap();
+        add_pair(&config_path, &a, &b, false, false, None, None, None, false).unwrap();
 
         assert!(matches!(
             remove_pair(&config_path, 0),
@@ -879,6 +987,7 @@ a_to_b = "gzip -c"
             Some("gzip -c".into()),
             Some("gunzip -c".into()),
             None,
+            false,
         )
         .unwrap();
 
@@ -1059,6 +1168,7 @@ pipeline_timeout_secs = 30
             Some("gzip -c".into()),
             Some("gunzip -c".into()),
             Some(42),
+            false,
         )
         .unwrap();
 
@@ -1069,5 +1179,125 @@ pipeline_timeout_secs = 30
             }
             _ => panic!("expected Command transform"),
         }
+    }
+
+    #[test]
+    fn test_add_pair_missing_root_error_is_actionable() {
+        let dir = TempDir::new().unwrap();
+        let dir_a = dir.path().join("a");
+        fs::create_dir_all(&dir_a).unwrap();
+        let missing_b = dir.path().join("notes/bar");
+
+        let config_path = dir.path().join("config.toml");
+        let a_pattern = format!("{}/*.md", dir_a.display());
+        let b_pattern = format!("{}/*.md", missing_b.display());
+
+        let err = add_pair(
+            &config_path,
+            &a_pattern,
+            &b_pattern,
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+
+        match &err {
+            ConfigError::AddRootNotFound {
+                side,
+                pattern,
+                root,
+            } => {
+                assert_eq!(*side, "B");
+                assert_eq!(pattern, &b_pattern);
+                assert_eq!(root, &missing_b);
+            }
+            other => panic!("expected AddRootNotFound, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains(&missing_b.display().to_string()), "{msg}");
+        assert!(msg.contains(&b_pattern), "{msg}");
+        assert!(
+            msg.contains(&format!("mkdir -p '{}'", missing_b.display())),
+            "{msg}"
+        );
+        assert!(msg.contains("--create-dirs"), "{msg}");
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn test_add_pair_create_dirs_creates_missing_roots() {
+        let dir = TempDir::new().unwrap();
+        let missing_a = dir.path().join("x/a");
+        let missing_b = dir.path().join("y/b");
+
+        let config_path = dir.path().join("config.toml");
+        let a_pattern = format!("{}/**/*.md", missing_a.display());
+        let b_pattern = format!("{}/**/*.md", missing_b.display());
+
+        let added = add_pair(
+            &config_path,
+            &a_pattern,
+            &b_pattern,
+            false,
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        assert!(missing_a.is_dir());
+        assert!(missing_b.is_dir());
+        assert_eq!(added.created, vec![missing_a.clone(), missing_b.clone()]);
+        assert_eq!(load(&config_path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_add_pair_create_dirs_reports_nothing_when_roots_exist() {
+        let dir = TempDir::new().unwrap();
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let config_path = dir.path().join("config.toml");
+        let a_pattern = format!("{}/*.md", dir_a.display());
+        let b_pattern = format!("{}/*.md", dir_b.display());
+
+        let added = add_pair(
+            &config_path,
+            &a_pattern,
+            &b_pattern,
+            false,
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(added.created.is_empty());
+    }
+
+    #[test]
+    fn test_load_missing_config_error_names_path() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("nope.toml");
+        let err = load(&config_path).unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("read config"), "{msg}");
+        assert!(msg.contains(&config_path.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn test_shell_quote() {
+        assert_eq!(shell_quote(Path::new("/a b/c")), "'/a b/c'");
+        assert_eq!(shell_quote(Path::new("/it's")), "'/it'\\''s'");
     }
 }
